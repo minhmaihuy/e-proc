@@ -12,6 +12,12 @@ export interface PracticeResultRow {
   email: string;
   status: string;
   violation_count: number;
+  violation_events?: import('./ViolationDetailModal').ViolationEvent[];
+  exam_started_at?: string;
+  recording_password?: string;
+  recording_count?: number;
+  recording_incomplete?: boolean;
+  recording_finalized_at?: string;
   answer: string | null;
   ai_score: number | null;
   ai_feedback: string | null;
@@ -21,6 +27,8 @@ export interface PracticeResultRow {
 
 interface PracticeResultsTableProps {
   rows: PracticeResultRow[];
+  onEvents?: (row: PracticeResultRow) => void;
+  onRecording?: (id: number, email: string) => void;
   onSave: (studentId: number, score: number, feedback: string) => Promise<void>;
 }
 
@@ -31,7 +39,7 @@ function statusTone(status: string): string {
   return 'bg-slate-100 text-slate-600 ring-slate-300';
 }
 
-function PracticeResultsTable({ rows, onSave }: PracticeResultsTableProps) {
+function PracticeResultsTable({ rows, onSave, onRecording, onEvents }: PracticeResultsTableProps) {
   const [reviewing, setReviewing] = useState<PracticeResultRow | null>(null);
   const [score, setScore] = useState('');
   const [feedback, setFeedback] = useState('');
@@ -79,13 +87,24 @@ function PracticeResultsTable({ rows, onSave }: PracticeResultsTableProps) {
             )}
             {rows.map((row) => (
               <tr key={row.student_id}>
-                <td className="font-medium text-slate-900">{row.email}</td>
+                <td className="font-medium text-slate-900">{row.email}
+                  {row.recording_password && <div>ZIP password <code>{row.recording_password}</code></div>}
+                  {onRecording && <div>
+                    <button type="button" className="text-blue-700 underline" onClick={() => onRecording(row.student_id, row.email)}>
+                      View recording ({row.recording_count ?? 0})
+                    </button>
+                    {(!!row.recording_incomplete || (row.status === 'submitted' && !row.recording_finalized_at)) &&
+                      <span className="ml-2 text-red-700">Incomplete recording</span>}
+                  </div>}
+                </td>
                 <td>
                   <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide ring-1 ring-inset ${statusTone(row.status)}`}>
                     {row.status}
                   </span>
                 </td>
                 <td className="tabular-nums">
+                  {!!row.violation_events?.length && onEvents &&
+                    <button className="mr-2 text-blue-700 underline" onClick={() => onEvents(row)}>View details ({row.violation_events.length})</button>}
                   {row.violation_count > 0
                     ? <span className="font-semibold text-orange-700">{row.violation_count}</span>
                     : <span className="text-slate-400">0</span>}

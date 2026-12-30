@@ -19,6 +19,7 @@ export interface ViolationEvent {
 
 interface ViolationDetailModalProps {
   email: string;
+  startedAt?: string;
   events: ViolationEvent[];
   onClose: () => void;
 }
@@ -34,7 +35,7 @@ function metadataSummary(raw: ViolationEvent['metadata_json']): string | null {
   }
 }
 
-function ViolationDetailModal({ email, events, onClose }: ViolationDetailModalProps) {
+function ViolationDetailModal({ email, events, onClose, startedAt }: ViolationDetailModalProps) {
   return (
     <div
       onClick={onClose}
@@ -71,6 +72,10 @@ function ViolationDetailModal({ email, events, onClose }: ViolationDetailModalPr
           ) : (
             events.map((event, index) => {
               const metadata = metadataSummary(event.metadata_json);
+              const utc = (value: string) => Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value)
+                ? value.replace(' ', 'T') + 'Z' : value);
+              const elapsed = startedAt ? Math.floor((utc(event.created_at) - utc(startedAt)) / 1000) : NaN;
+              const reviewOnly = ['rapid_text_insertion', 'multiple_display_detected', 'extension_overlay'].includes(event.type);
               return (
                 <div key={index} className="overflow-hidden rounded-xl border border-slate-200 bg-white">
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-slate-100 bg-slate-50 px-4 py-2.5 text-xs">
@@ -78,7 +83,9 @@ function ViolationDetailModal({ email, events, onClose }: ViolationDetailModalPr
                       <span className="h-2 w-2 rounded-full bg-orange-500" /> {event.type}
                     </span>
                     <span className="flex items-center gap-1 text-slate-500">
-                      {new Date(event.created_at).toLocaleString()}
+                      {new Date(utc(event.created_at)).toLocaleString()}
+                      {elapsed >= 0 && ` · Exam +${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`}
+                      {reviewOnly && ' · Review only'}
                     </span>
                     {event.text_length != null && (
                       <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-slate-700">

@@ -18,6 +18,8 @@ vi.mock('../services/api', () => ({
 
 vi.mock('../services/examRecorder', () => ({
   isActive: () => true,
+  getCaptureStream: () => null,
+  watchRecording: () => () => undefined,
   requestSetup: vi.fn().mockResolvedValue({ ok: true }),
   setOnRecordingStopped: vi.fn(),
   start: vi.fn(),
@@ -187,6 +189,23 @@ describe('StudentExam answered-question mouse navigation', () => {
     expect(screen.queryByText(/violation\(s\) recorded/i)).not.toBeInTheDocument();
     expect(screen.queryByText('Exam Locked')).not.toBeInTheDocument();
     expect(screen.queryByText('Copy, cut, and paste are not allowed during the exam.')).not.toBeInTheDocument();
+  });
+
+  it('retries the video before submission without changing saved answers', async () => {
+    const recording = await import('../services/examRecorder');
+    const response = await apiMocks.getQuestions();
+    apiMocks.getQuestions.mockResolvedValue({ data: { ...response.data, recording: { mode: 'local' } } });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.mocked(recording.stopAndSave).mockRejectedValueOnce(new Error('Storage unavailable'));
+    renderExam();
+    fireEvent.click(await screen.findByRole('button', { name: 'Submit Exam' }));
+    const retry = await screen.findByText('Retry saving and submitting');
+    expect(apiMocks.submit).not.toHaveBeenCalled();
+    const saves = apiMocks.saveAnswer.mock.calls.length;
+    fireEvent.click(retry);
+    expect(await screen.findByText('Submission complete')).toBeInTheDocument();
+    expect(apiMocks.saveAnswer).toHaveBeenCalledTimes(saves);
+    expect(apiMocks.submit).toHaveBeenCalledTimes(1);
   });
 
   it('still reports a genuine editor copy attempt after question navigation', async () => {

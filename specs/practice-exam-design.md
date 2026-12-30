@@ -1,5 +1,9 @@
 # Practice Exam Mode
 
+## Ghi hình và bảo vệ bài làm
+
+Áp dụng [đặc tả ghi hình chung](recording-integrity-design.md). Practice lưu câu trả lời cuối trước khi chốt video và nộp bài. Sau khi tải lại, phải chia sẻ lại màn hình nếu đợt thi yêu cầu ghi hình. Results hỗ trợ mật khẩu Local, video S3 và các sự kiện cần rà soát. Giám sát trực tiếp WebRTC vẫn dành riêng cho Exam.
+
 ## Problem
 
 Practice là chế độ thi thứ hai: một đề `.docx` duy nhất cho cả đợt thi, học viên nộp một

@@ -76,7 +76,7 @@ function Results() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   // Forensic popup: xem chi tiết các lần vi phạm (kèm nội dung paste) của 1 học viên
-  const [violationDetail, setViolationDetail] = useState<{ email: string; events: any[] } | null>(null);
+  const [violationDetail, setViolationDetail] = useState<{ email: string; events: any[]; startedAt?: string } | null>(null);
 
   useEffect(() => {
     loadBatch();
@@ -212,7 +212,9 @@ function Results() {
         </div>
       ) : isPracticeBatch ? (
         // Đề .docx là một bài duy nhất nên không có khung xem theo từng câu hỏi.
-        <PracticeResultsTable rows={practiceResults} onSave={handleSavePracticeScore} />
+        <PracticeResultsTable rows={practiceResults} onSave={handleSavePracticeScore}
+          onEvents={row => setViolationDetail({ email: row.email, events: row.violation_events || [], startedAt: row.exam_started_at })}
+          onRecording={batch?.record_mode === 's3' ? openRecordings : undefined} />
       ) : (
         <>
           <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden mb-8">
@@ -233,6 +235,9 @@ function Results() {
                       <td className="px-6 py-4">
                         <div className="font-medium text-slate-900">{r.student.email}</div>
                         {/* Mật khẩu giải nén video record (mode local). HV không thấy — chỉ admin. */}
+                        {batch?.record_mode === 's3' && (!!r.student.recording_incomplete ||
+                          (r.student.status === 'submitted' && !r.student.recording_finalized_at)) &&
+                          <span className="text-red-700">Incomplete recording</span>}
                         {r.student.recording_password && (
                           <div className="mt-1.5 flex flex-col gap-1 text-xs text-slate-500">
                             <span className="flex items-center gap-1"><KeyRound size={12} /> Decryption password:</span>
@@ -273,7 +278,7 @@ function Results() {
                         </span>
                       </td>
                       <td className="px-6 py-4">
-                        {r.violations > 0 ? (
+                        {r.violations > 0 || !!r.violation_events?.length ? (
                           <div className="space-y-2">
                             <span className="inline-flex items-center gap-1.5 text-red-600 font-semibold text-sm">
                               <ShieldAlert size={14} />
@@ -315,7 +320,7 @@ function Results() {
                             {/* Forensic: xem nội dung paste / thời điểm từng lần vi phạm */}
                             {r.violation_events && r.violation_events.length > 0 && (
                               <button
-                                onClick={() => setViolationDetail({ email: r.student.email, events: r.violation_events })}
+                                onClick={() => setViolationDetail({ email: r.student.email, events: r.violation_events, startedAt: r.student.exam_started_at })}
                                 className="mt-2 inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition-colors"
                               >
                                 <Search size={12} /> View details ({r.violation_events.length})
@@ -519,6 +524,7 @@ function Results() {
         <ViolationDetailModal
           email={violationDetail.email}
           events={violationDetail.events}
+          startedAt={violationDetail.startedAt}
           onClose={() => setViolationDetail(null)}
         />
       )}

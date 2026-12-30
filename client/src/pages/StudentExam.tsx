@@ -6,6 +6,8 @@ import {
   type ExamQuestionsResponse,
   type StudentExamQuestion,
 } from '../services/api';
+import { useExamPanels } from '../hooks/useExamPanels';
+import { useAssessmentRecording } from '../hooks/useAssessmentRecording';
 import * as examRecorder from '../services/examRecorder';
 import { startLivePublisher, type LivePublisher } from '../services/livePublisher';
 import { getExamEnvironmentSnapshot } from '../services/examEnvironment';
@@ -20,9 +22,7 @@ import { useExamClipboardProtection } from '../hooks/useExamClipboardProtection'
 
 const CLIPBOARD_VIOLATION_COOLDOWN_MS = 3000;
 const FULLSCREEN_EXIT_TIMEOUT_MS = 5000;
-const VIEWPORT_SHRINK_THRESHOLD_PX = 80;
-const VIEWPORT_CHECK_INTERVAL_MS = 1500;
-const VIEWPORT_SUSTAIN_POLLS = 2;
+
 
 type Question = StudentExamQuestion;
 
@@ -86,7 +86,7 @@ function StudentExam() {
   // Thông báo khi bài thi bị block (timeout / vắng mặt quá lâu)
   const [blockedReason, setBlockedReason] = useState<BlockReason | null>(null);
   // Modal yêu cầu bật lại ghi màn hình (khi recorder mất state sau reload/F5)
-  const [recordingLost, setRecordingLost] = useState(false);
+  const { enabled: recordEnabled, loadRecording, finish, finishingRef, blocked, recordingNotice } = useAssessmentRecording();
   const editorRef = useRef<CodeEditorHandle>(null);
   const debounceRef = useRef<NodeJS.Timeout | null>(null);
   const clipboardCooldownRef = useRef<Record<string, number>>({});
@@ -94,8 +94,6 @@ function StudentExam() {
   const violationWarningModalTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const fullscreenExitTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const fullscreenAutoSubmitTriggeredRef = useRef(false);
-  const viewportShrinkPollCountRef = useRef(0);
-  const documentWidthBaselineRef = useRef<number | null>(null);
   const devtoolsViolationCooldownRef = useRef<number>(0);
   // [Anti-Cheat v2] focus heartbeat refs
   const focusLostTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -119,8 +117,6 @@ function StudentExam() {
   // [C-4] studentToken dùng để xác thực với backend (thay thế x-student-id header)
   const studentToken = localStorage.getItem('studentToken');
   const studentEmail = localStorage.getItem('studentEmail');
-  const recordMode = (localStorage.getItem('recordMode') || 'none') as 'none' | 'local' | 's3';
-  const recordEnabled = recordMode !== 'none'; // có ghi màn hình (local hoặc s3)
 
   useEffect(() => {
     if (!studentId || !studentToken) {
@@ -171,7 +167,6 @@ function StudentExam() {
           throw new Error('The exam could not be started. Please contact your administrator.');
         }
 
-        setStarted(true);
         // Sau khi start, gọi getQuestions để lấy time_remaining
         const qRes = await studentApi.getQuestions();
         if (hasPracticeRedirect(qRes.data)) {
@@ -179,8 +174,10 @@ function StudentExam() {
           return;
         }
         loadQuestions(qRes.data);
+        setStarted(true);
       } catch (error: unknown) {
         console.error('[Exam] Error:', error);
+        if (examRecorder.getCaptureStream()) examRecorder.cancelSetup();
         const requestError = readExamRequestError(error);
         // Xử lý trường hợp bị block (410 Gone)
         if (requestError.status === 410) {
@@ -274,6 +271,7 @@ function StudentExam() {
     if (submittingRef.current) return;
     if (!force && !confirm('Are you sure you want to submit?')) return;
 
+    submittingRef.current = true;
     setSubmitting(true);
 
     if (debounceRef.current) {
@@ -281,36 +279,30 @@ function StudentExam() {
       debounceRef.current = null;
     }
     try {
-      await Promise.all(
+      if (!finishingRef.current) await Promise.all(
         Object.entries(answersRef.current).map(([order, answer]) => studentApi.saveAnswer(Number(order), answer))
       );
     } catch (saveError) {
       console.error('[exam] final answer flush failed:', saveError);
       if (!force) {
         alert('Your latest answer could not be saved. Please check the connection and submit again.');
+        submittingRef.current = false;
         setSubmitting(false);
         return;
       }
     }
 
-    // Dừng ghi màn hình và lưu nốt file cuối TRƯỚC khi submit — bao trọn mọi đường
-    // (thủ công / cheating / timeout). Bọc try/catch để lỗi ghi file không chặn submit.
     try {
-      await examRecorder.stopAndSave();
-    } catch (recErr) {
-      console.error('[exam] stopAndSave failed (non-fatal):', recErr);
-    }
-
-    try {
-      await studentApi.submit(); // [C-4] token tự động qua interceptor
+      await finish(() => studentApi.submit(), force);
       document.exitFullscreen().catch(() => { });
       navigate('/submit');
     } catch (error) {
       console.error(error);
-      alert('Error submitting exam. Please contact support.');
+      if (!finishingRef.current) alert('Error submitting exam. Please contact support.');
+      submittingRef.current = false;
       setSubmitting(false);
     }
-  }, [navigate]);
+  }, [finish, finishingRef, navigate]);
 
   const handleViolation = useCallback(async (
     type: string,
@@ -319,10 +311,11 @@ function StudentExam() {
     const now = Date.now();
     // Global cooldown: ignore multiple violations within 3 seconds
     // This prevents copy+paste or alt+tab from counting as 2 violations instantly
-    if (now - lastViolationTimeRef.current < 3000) {
+    const reviewOnly = ['extension_overlay', 'rapid_text_insertion', 'multiple_display_detected'].includes(type);
+    if (!reviewOnly && type !== 'recording_stopped' && now - lastViolationTimeRef.current < 3000) {
       return false;
     }
-    lastViolationTimeRef.current = now;
+    if (!reviewOnly) lastViolationTimeRef.current = now;
 
     try {
       const res = await studentApi.reportViolation(type, meta); // [C-4] token tự động
@@ -372,7 +365,7 @@ function StudentExam() {
   }, [clearFullscreenExitTimeout, handleSubmit]);
 
   const reconcileFullscreenState = useCallback(() => {
-    if (!startedRef.current || lockedRef.current || submittingRef.current) {
+    if (blocked || !startedRef.current || lockedRef.current || submittingRef.current) {
       clearFullscreenExitTimeout();
       return;
     }
@@ -380,8 +373,6 @@ function StudentExam() {
     if (document.fullscreenElement) {
       clearFullscreenExitTimeout();
       fullscreenAutoSubmitTriggeredRef.current = false;
-      documentWidthBaselineRef.current = document.documentElement.getBoundingClientRect().width;
-      viewportShrinkPollCountRef.current = 0;
       return;
     }
 
@@ -402,7 +393,7 @@ function StudentExam() {
         await handleViolation('fullscreen_exit');
       }, FULLSCREEN_EXIT_TIMEOUT_MS);
     }, FULLSCREEN_EXIT_TIMEOUT_MS);
-  }, [clearFullscreenExitTimeout, handleViolation]);
+  }, [blocked, clearFullscreenExitTimeout, handleViolation]);
 
   useEffect(() => {
     const handleFullscreenChange = () => reconcileFullscreenState();
@@ -431,50 +422,6 @@ function StudentExam() {
     return () => clearInterval(interval);
   }, [started, locked, submitting, reconcileFullscreenState]);
 
-  // Phát hiện extension side-panel (vd: Monica AI) che một phần viewport
-  // mà không thoát Fullscreen API thực sự, nên fullscreenchange không bắn.
-  // Lưu ý: window.innerWidth/window.screen.width KHÔNG đổi khi Chrome Side Panel
-  // mở trong lúc đang fullscreen (đã đo thực nghiệm) — chỉ document.documentElement/
-  // body mới phản ánh đúng shrink thật, nên phải so với baseline ghi lúc vào fullscreen.
-  // Yêu cầu shrink kéo dài qua nhiều lần poll để tránh false positive
-  // trong lúc chuyển đổi fullscreen (giống lý do devtools window-size check cũ đã bị gỡ).
-  useEffect(() => {
-    if (!started || locked || submitting) {
-      viewportShrinkPollCountRef.current = 0;
-      return;
-    }
-
-    const interval = setInterval(() => {
-      if (!document.fullscreenElement) {
-        viewportShrinkPollCountRef.current = 0;
-        return;
-      }
-
-      const currentWidth = document.documentElement.getBoundingClientRect().width;
-
-      // Trường hợp effect mount sau khi fullscreen đã bật sẵn (vd: resume sau reload)
-      // thì fullscreenchange không bắn lại, nên baseline chưa được ghi — ghi ngay tại đây.
-      if (documentWidthBaselineRef.current === null) {
-        documentWidthBaselineRef.current = currentWidth;
-        viewportShrinkPollCountRef.current = 0;
-        return;
-      }
-
-      const widthShrink = documentWidthBaselineRef.current - currentWidth;
-      if (widthShrink > VIEWPORT_SHRINK_THRESHOLD_PX) {
-        viewportShrinkPollCountRef.current += 1;
-        if (viewportShrinkPollCountRef.current >= VIEWPORT_SUSTAIN_POLLS) {
-          viewportShrinkPollCountRef.current = 0;
-          void handleViolation('extension_panel');
-        }
-      } else {
-        viewportShrinkPollCountRef.current = 0;
-      }
-    }, VIEWPORT_CHECK_INTERVAL_MS);
-
-    return () => clearInterval(interval);
-  }, [started, locked, submitting, handleViolation]);
-
   // [Anti-Cheat] Focus detection: bắt việc mất focus cửa sổ (mở Notes/Maccy/app khác trên macOS
   // song song mà không thoát fullscreen — visibilitychange & fullscreenchange đều không bắn).
   //
@@ -487,7 +434,7 @@ function StudentExam() {
   const FOCUS_LOST_GRACE_MS = 3000;
 
   useEffect(() => {
-    if (!started || locked || submitting) {
+    if (!started || locked || submitting || blocked) {
       if (focusLostTimeoutRef.current) {
         clearTimeout(focusLostTimeoutRef.current);
         focusLostTimeoutRef.current = null;
@@ -525,7 +472,7 @@ function StudentExam() {
         focusLostTimeoutRef.current = null;
       }
     };
-  }, [started, locked, submitting, handleViolation]);
+  }, [started, locked, submitting, handleViolation, blocked]);
 
   // Ghi màn hình: đăng ký handler khi thí sinh tự dừng chia sẻ giữa bài.
   // recording_stopped → backend khóa NGAY lần đầu → handleViolation auto-submit.
@@ -536,16 +483,6 @@ function StudentExam() {
       void handleViolation('recording_stopped');
     });
   }, [handleViolation, recordEnabled]);
-
-  // Resume-after-reload guard: nếu vào /exam khi bài đang chạy nhưng recorder KHÔNG
-  // còn active (thí sinh F5/reload làm mất singleton), yêu cầu bật lại ghi màn hình.
-  // Chỉ áp dụng khi batch bật record.
-  useEffect(() => {
-    if (!recordEnabled) return;
-    if (started && !locked && !submitting && !examRecorder.isActive()) {
-      setRecordingLost(true);
-    }
-  }, [started, locked, submitting, recordEnabled]);
 
   // [Anti-Cheat v2] Dynamic watermark interval
   useEffect(() => {
@@ -693,7 +630,7 @@ function StudentExam() {
   }, [clearFullscreenExitTimeout]);
 
   useEffect(() => {
-    if (started && timerReady && !loading && !locked && !submitting) {
+    if (started && timerReady && !loading && !locked && !submitting && !finishingRef.current) {
       const timer = setInterval(() => {
         setTimeLeft(prev => {
           if (prev <= 1) {
@@ -724,6 +661,7 @@ function StudentExam() {
       throw new Error('No questions were assigned to this exam. Please contact your administrator.');
     }
 
+    if (!Array.isArray(data)) loadRecording(data.recording);
     setQuestions(q);
     const savedAnswers: { [key: number]: string } = {};
     q.forEach((question) => {
@@ -785,6 +723,8 @@ function StudentExam() {
   // Own keyboard and native clipboard events at document capture so question text,
   // navigation, and the editor share one protection boundary. Monaco-level commands
   // remain in CodeEditor as a fallback when that component is used elsewhere.
+  useExamPanels(started && !blocked && !locked && !submitting, handleViolation);
+
   useExamClipboardProtection({
     active: started && !locked && !submitting,
     onAttempt: handleClipboardAttempt,
@@ -808,19 +748,6 @@ function StudentExam() {
       questionId: currentQuestionIdRef.current,
     });
   }, [started, locked, submitting, handleViolation]);
-
-  // Bật lại ghi màn hình sau khi recorder mất state (reload/F5). Chia sẻ lại
-  // toàn màn hình; đạt → tiếp tục thi, không đạt → giữ modal chặn.
-  const handleResumeRecording = useCallback(async () => {
-    // Resume sau F5: dirHandle (local) không sống qua reload → phải chọn lại thư mục.
-    // Password lấy lại từ localStorage (server đã cấp lúc verify, tái dùng đúng pass cũ).
-    const setup = await examRecorder.requestSetup(recordMode === 'none' ? 's3' : recordMode);
-    if (!setup.ok) return; // giữ modal, thí sinh phải thử lại
-    const password = localStorage.getItem('recordingPassword');
-    examRecorder.start({ mode: recordMode === 'none' ? 's3' : recordMode, password });
-    examRecorder.setOnRecordingStopped(() => { void handleViolation('recording_stopped'); });
-    setRecordingLost(false);
-  }, [handleViolation, recordMode]);
 
   const saveAnswer = useCallback((order: number, text: string) => {
     let detector = rapidInsertionDetectorsRef.current.get(order);
@@ -896,6 +823,8 @@ function StudentExam() {
       </div>
     );
   }
+
+  if (blocked) return recordingNotice(() => void handleSubmit(true));
 
   if (locked) {
     return (
@@ -1077,7 +1006,7 @@ function StudentExam() {
                                 type={multiple ? 'checkbox' : 'radio'}
                                 name={`q-${currentQuestion.question_order}`}
                                 checked={checked}
-                                disabled={locked || submitting}
+                                disabled={blocked || locked || submitting}
                                 onChange={() => toggleQuizAnswer(currentQuestion.question_order, opt.key, multiple)}
                                 className={`w-5 h-5 text-blue-600 border-slate-300 focus:ring-blue-500 ${
                                   multiple ? 'rounded' : 'rounded-full'
@@ -1125,7 +1054,7 @@ function StudentExam() {
                       currentQuestion.type,
                       currentQuestion.module
                     )}
-                    disabled={locked || submitting}
+                    disabled={blocked || locked || submitting}
                     height="550px"
                   />
                 </Suspense>
@@ -1207,31 +1136,8 @@ function StudentExam() {
         </div>
       </div>
 
+      {recordingNotice(() => void handleSubmit(true))}
       {/* Modals & Overlays */}
-      {recordingLost && !locked && (
-        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center z-[10000] p-4">
-          <div className="bg-white p-8 rounded-2xl max-w-md w-full text-center border border-red-200 shadow-2xl">
-            <div className="w-16 h-16 bg-red-100 text-red-600 rounded-full flex items-center justify-center mx-auto mb-6">
-              <svg className="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-              </svg>
-            </div>
-            <h3 className="text-xl font-bold text-red-600 mb-4">
-              Screen recording interrupted
-            </h3>
-            <p className="text-slate-600 mb-8 leading-relaxed">
-              Screen recording was lost (possibly due to a page reload). You must share
-              your <strong className="text-slate-900">entire screen</strong> again to continue the exam.
-            </p>
-            <button 
-              onClick={handleResumeRecording} 
-              className="w-full inline-flex justify-center items-center px-6 py-3 bg-red-600 text-white rounded-xl font-bold hover:bg-red-700 transition-colors shadow-sm"
-            >
-              Restart Screen Recording
-            </button>
-          </div>
-        </div>
-      )}
 
       {violationWarningModal && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">

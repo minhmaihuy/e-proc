@@ -2037,6 +2037,8 @@ router.get('/batches/:id/practice-results', async (req: Request, res: Response) 
 
     const result = await db.query(`
       SELECT s.id as student_id, s.email, s.status, s.exam_started_at,
+             s.recording_password, s.recording_incomplete, s.recording_finalized_at,
+             (SELECT COUNT(*) FROM recording_parts rp WHERE rp.student_id = s.id AND rp.batch_id = s.batch_id) as recording_count,
              ps.id as submission_id, ps.answer, ps.ai_score, ps.ai_feedback,
              ps.trainer_score, ps.trainer_feedback,
              (SELECT SUM(v.count) FROM violations v WHERE v.student_id = s.id) as violations
@@ -2046,7 +2048,20 @@ router.get('/batches/:id/practice-results', async (req: Request, res: Response) 
       ORDER BY s.email
     `, [batchId]);
 
-    res.json(result.rows.map((r: any) => ({ ...r, violations: parseInt(r.violations) || 0 })));
+    const events = await db.query(`
+      SELECT e.student_id, e.type, e.text_length, e.content_preview, e.question_id, e.metadata_json, e.created_at
+      FROM violation_events e JOIN students s ON s.id = e.student_id AND s.batch_id = e.batch_id
+      WHERE s.batch_id = ? ORDER BY e.created_at DESC
+    `, [batchId]);
+    const grouped = new Map<number, typeof events.rows>();
+    for (const event of events.rows) {
+      if (!grouped.has(event.student_id)) grouped.set(event.student_id, []);
+      grouped.get(event.student_id)!.push(event);
+    }
+    res.json(result.rows.map((r: any) => ({
+      ...r, violation_count: Number(r.violations || 0), violations: Number(r.violations || 0),
+      violation_events: grouped.get(r.student_id) || [],
+    })));
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }

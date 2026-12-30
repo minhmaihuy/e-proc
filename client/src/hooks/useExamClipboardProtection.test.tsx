@@ -92,6 +92,23 @@ describe('useExamClipboardProtection', () => {
     unmount();
   });
 
+  it.each(['insertFromPaste', 'insertFromPasteAsQuotation', 'insertFromDrop', 'insertFromYank',
+    'deleteByCut', 'insertText', 'insertCompositionText', 'insertReplacementText'])(
+    'handles %s without keyboard events', (inputType) => {
+      const onAttempt = vi.fn();
+      const { unmount } = render(<Harness active onAttempt={onAttempt} />);
+      const dispatch = () => document.body.dispatchEvent(
+        new InputEvent('beforeinput', { inputType, bubbles: true, cancelable: true }),
+      );
+      const allowed = ['insertText', 'insertCompositionText', 'insertReplacementText'].includes(inputType);
+      expect(dispatch()).toBe(allowed);
+      expect(onAttempt).toHaveBeenCalledTimes(allowed ? 0 : 1);
+      if (!allowed) expect(onAttempt).toHaveBeenCalledWith(inputType === 'deleteByCut' ? 'cut_attempt' : 'paste_attempt');
+      unmount();
+      expect(dispatch()).toBe(true);
+    },
+  );
+
   it('does not block while inactive and removes listeners on unmount', () => {
     const onAttempt = vi.fn();
     const { getByRole, rerender, unmount } = render(

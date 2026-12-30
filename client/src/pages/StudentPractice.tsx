@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import { useNavigate } from 'react-router-dom';
 import DOMPurify from 'dompurify';
+import { useExamPanels } from '../hooks/useExamPanels';
+import { useAssessmentRecording } from '../hooks/useAssessmentRecording';
+import * as examRecorder from '../services/examRecorder';
 import { studentApi } from '../services/api';
 import CodeEditor, { detectLanguage } from '../components/CodeEditor';
 import type { CodeEditorHandle } from '../components/CodeEditor';
@@ -75,6 +78,7 @@ function StudentPractice() {
   const lastViolationTimeRef = useRef<number>(0);
   const rapidInsertionDetectorRef = useRef(new RapidInsertionDetector());
   const answerRef = useRef('');
+  const { enabled: recordEnabled, loadRecording, finish, finishingRef, blocked, recordingNotice } = useAssessmentRecording();
   const navigate = useNavigate();
 
   const studentId = localStorage.getItem('studentId');
@@ -95,8 +99,10 @@ function StudentPractice() {
         // GET /student/practice tự start (set deadline) ở lần gọi đầu
         const res = await studentApi.getPractice();
         setStarted(true);
+        loadRecording(res.data.recording);
         loadPractice(res.data);
       } catch (error: any) {
+        if (examRecorder.getCaptureStream()) examRecorder.cancelSetup();
         if (error.response?.status === 410) {
           const reason: BlockReason = error.response.data?.reason ?? 'submitted';
           setBlockedReason(reason);
@@ -147,31 +153,43 @@ function StudentPractice() {
     if (submittingRef.current) return;
     if (!force && !confirm('Are you sure you want to submit?')) return;
 
+    submittingRef.current = true;
     setSubmitting(true);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
     try {
-      await studentApi.submitPractice();
+      if (!finishingRef.current && !lockedRef.current) {
+        try {
+          await studentApi.savePracticeAnswer(answerRef.current);
+        } catch (error) {
+          if (!force) throw error;
+        }
+      }
+      await finish(() => studentApi.submitPractice(), force);
       document.exitFullscreen().catch(() => { });
       navigate('/submit');
     } catch (error) {
       console.error(error);
-      alert('Error submitting exam. Please contact support.');
+      if (!finishingRef.current) alert('Error submitting exam. Please contact support.');
+      submittingRef.current = false;
       setSubmitting(false);
     }
-  }, [navigate]);
+  }, [finish, finishingRef, navigate]);
 
   const handleViolation = useCallback(async (
     type: string,
-    meta?: { textLength?: number; metadata?: Record<string, number> },
+    meta?: { contentPreview?: string; textLength?: number; metadata?: Record<string, number> },
   ): Promise<boolean> => {
     const now = Date.now();
-    if (now - lastViolationTimeRef.current < 3000) {
+    const reviewOnly = ['extension_overlay', 'rapid_text_insertion', 'multiple_display_detected'].includes(type);
+    if (!reviewOnly && type !== 'recording_stopped' && now - lastViolationTimeRef.current < 3000) {
       return false;
     }
-    lastViolationTimeRef.current = now;
+    if (!reviewOnly) lastViolationTimeRef.current = now;
 
     try {
       const res = await studentApi.reportViolation(type, meta);
       setViolationCount(res.data.total_violations);
+      if (res.data.forensic_only) return false;
       if (res.data.locked) {
         setLocked(true);
         clearFullscreenExitTimeout();
@@ -208,8 +226,13 @@ function StudentPractice() {
   }, [clearFullscreenExitTimeout, handleSubmit]);
 
   useEffect(() => {
+    if (!recordEnabled) return;
+    examRecorder.setOnRecordingStopped(() => { void handleViolation('recording_stopped'); });
+  }, [recordEnabled, handleViolation]);
+
+  useEffect(() => {
     const handleFullscreenChange = () => {
-      if (!startedRef.current || lockedRef.current || submittingRef.current) {
+      if (blocked || !startedRef.current || lockedRef.current || submittingRef.current) {
         clearFullscreenExitTimeout();
         return;
       }
@@ -262,7 +285,7 @@ function StudentPractice() {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [clearFullscreenExitTimeout, handleSubmit, handleViolation]);
+  }, [blocked, clearFullscreenExitTimeout, handleSubmit, handleViolation]);
 
   const triggerDevtoolsViolation = useCallback(() => {
     if (!startedRef.current || lockedRef.current || submittingRef.current) return;
@@ -341,7 +364,7 @@ function StudentPractice() {
   }, [clearFullscreenExitTimeout]);
 
   useEffect(() => {
-    if (started && !locked) {
+    if (started && !locked && !submitting && !finishingRef.current) {
       const timer = setInterval(() => {
         setTimeLeft(prev => {
           if (prev <= 1) {
@@ -353,7 +376,7 @@ function StudentPractice() {
       }, 1000);
       return () => clearInterval(timer);
     }
-  }, [handleSubmit, locked, started]);
+  }, [handleSubmit, locked, started, submitting, finishingRef]);
 
   useEffect(() => {
     return () => {
@@ -413,6 +436,8 @@ function StudentPractice() {
     clipboardCooldownRef.current[type] = now;
     void handleViolation(type);
   }, [handleViolation, locked, showClipboardWarning, started, submitting]);
+
+  useExamPanels(started && !blocked && !locked && !submitting, handleViolation);
 
   useExamClipboardProtection({
     active: started && !locked && !submitting,
@@ -499,6 +524,8 @@ function StudentPractice() {
     );
   }
 
+  if (blocked) return recordingNotice(() => void handleSubmit(true));
+
   if (locked) {
     return (
       <div className="flex min-h-screen items-center justify-center p-4">
@@ -552,6 +579,7 @@ function StudentPractice() {
 
   return (
     <div className="min-h-screen select-none bg-slate-50 pb-20">
+      {recordingNotice(() => void handleSubmit(true))}
       {/* Header dinh, cung khuon voi StudentExam de hai trang thi khong lech nhau.
           Dong ho noi cu dinh vi fixed nen de len noi dung o man hinh hep. */}
       <div className="sticky top-0 z-40 border-b border-slate-200 bg-white shadow-sm">
@@ -635,8 +663,11 @@ function StudentPractice() {
                   onCopyAttempt={handleCopyAttempt}
                   onCutAttempt={handleCutAttempt}
                   onPasteAttempt={handlePasteAttempt}
+                  onSuspiciousPaste={(contentPreview, textLength) => {
+                    if (!locked && !submitting) void handleViolation('suspicious_paste', { contentPreview, textLength });
+                  }}
                   defaultLanguage={practiceLanguage}
-                  disabled={locked || submitting}
+                  disabled={blocked || locked || submitting}
                   height={runResult || runError ? 'calc(100vh - 420px)' : 'calc(100vh - 250px)'}
                 />
               </Suspense>

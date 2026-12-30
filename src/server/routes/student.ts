@@ -76,8 +76,13 @@ const toGMT7 = (utcDate: Date): Date => {
 // Không tự set status='submitted' — caller đảm nhiệm việc đó.
 async function finalizeSubmission(studentId: number): Promise<void> {
   const batchType = await db.query(`
-    SELECT b.exam_type FROM students s JOIN batches b ON s.batch_id = b.id WHERE s.id = ?
+    SELECT b.exam_type, b.practice_exam_id FROM students s JOIN batches b ON s.batch_id = b.id WHERE s.id = ?
   `, [studentId]);
+  if (batchType.rows[0]?.practice_exam_id) {
+    const sub = await db.query('SELECT id FROM practice_submissions WHERE student_id = ?', [studentId]);
+    if (sub.rows[0]?.id) cache.addToQueue(sub.rows[0].id, studentId, 'practice');
+    return;
+  }
   const examType = batchType.rows[0]?.exam_type || 'essay';
 
   if (examType === 'quiz') {
@@ -114,6 +119,29 @@ async function finalizeSubmission(studentId: number): Promise<void> {
       if (queued.rows.length === 0) cache.addToQueue(eq.id, studentId);
     }
   }
+}
+
+async function recordingState(studentId: number, batchId: number) {
+  const policy = await currentTenantEvidencePolicy();
+  const row = (await db.query(`
+    SELECT b.record_mode, b.record_enabled, s.recording_password, s.recording_finalized_at
+    FROM students s JOIN batches b ON s.batch_id = b.id WHERE s.id = ? AND b.id = ?
+  `, [studentId, batchId])).rows[0];
+  const mode = effectiveBatchRecordMode(row?.record_mode, row?.record_enabled, policy.allowedRecordModes);
+  const nextPartIndex = mode === 's3' ? await nextRecordingPart(studentId, batchId) : 0;
+  return { mode, nextPartIndex, password: mode === 'local' ? row.recording_password : undefined,
+    finalized: mode === 's3' && Boolean(row.recording_finalized_at) };
+}
+
+async function nextRecordingPart(studentId: number, batchId: number): Promise<number> {
+  const parts = await db.query(
+    'SELECT part_index FROM recording_parts WHERE student_id = ? AND batch_id = ? ORDER BY part_index',
+    [studentId, batchId],
+  );
+  if (parts.rows.some((part, index) => Number(part.part_index) !== index)) {
+    throw new Error('Recording has missing parts. Contact the invigilator.');
+  }
+  return parts.rows.length;
 }
 
 type SubmitReason = 'manual' | 'timeout' | 'violation' | 'recording_stopped' | 'concurrent_session' | 'absent_too_long';
@@ -159,7 +187,7 @@ async function submitExamAtomically(
   });
 
   // Idempotent scoring/queueing is deliberately outside the short row-lock transaction.
-  await finalizeSubmission(studentId);
+  if (!transition.already) await finalizeSubmission(studentId);
   return transition;
 }
 
@@ -397,7 +425,6 @@ router.post('/verify', verifyRateLimit, async (req: Request, res: Response) => {
     const secret = process.env.JWT_SECRET!;
     // jti: định danh phiên riêng cho mỗi lần verify — dùng phát hiện dùng đồng thời nhiều client
     const jti = crypto.randomUUID();
-    await db.query('UPDATE students SET active_jti = ? WHERE id = ?', [jti, student.id]);
     const studentToken = jwt.sign(
       { studentId: student.id, batchId: student.batch_id, jti } as StudentTokenPayload,
       secret,
@@ -411,6 +438,9 @@ router.post('/verify', verifyRateLimit, async (req: Request, res: Response) => {
       student.record_enabled,
       tenantEvidence.allowedRecordModes,
     );
+    if (recordMode === 's3' && !isS3Configured()) {
+      return res.status(503).json({ error: 'Screen recording storage is unavailable. Contact your invigilator.' });
+    }
     const identityMode = effectiveBatchIdentityMode(
       student.identity_verification,
       tenantEvidence.identityVerification,
@@ -425,6 +455,8 @@ router.post('/verify', verifyRateLimit, async (req: Request, res: Response) => {
     // Với mode 'local': cấp password mã hóa zip (server sinh & giữ, học viên KHÔNG thấy).
     // Sinh 1 lần rồi tái dùng để resume-after-reload dùng lại đúng pass. Học viên chỉ
     // dùng ngầm để mã hóa file .zip; muốn xem lại video phải lấy pass từ trang Results.
+    const nextRecordingIndex = recordMode === 's3' ? await nextRecordingPart(student.id, student.batch_id) : 0;
+    await db.query('UPDATE students SET active_jti = ? WHERE id = ?', [jti, student.id]);
     let recordingPassword: string | null = student.recording_password || null;
     if (recordMode === 'local' && !recordingPassword) {
       recordingPassword = crypto.randomBytes(24).toString('base64url');
@@ -445,6 +477,7 @@ router.post('/verify', verifyRateLimit, async (req: Request, res: Response) => {
       exam_kind: student.practice_exam_id ? 'practice' : 'exam',
       record_enabled: recordMode === 's3', // giữ để tương thích ngược, nhưng phản ánh capability hiệu lực
       record_mode: recordMode,
+      next_recording_part: nextRecordingIndex,
       // chỉ trả pass khi local — client dùng ngầm để mã hóa, không hiển thị
       recording_password: recordMode === 'local' ? recordingPassword : undefined,
       identity_mode: identityMode,
@@ -871,7 +904,7 @@ router.get('/exam/questions', studentAuthMiddleware, sessionTracker, async (req:
       };
     });
 
-    res.json({ questions, time_remaining });
+    res.json({ questions, time_remaining, recording: await recordingState(parseInt(studentId), req.studentPayload!.batchId) });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -1028,6 +1061,7 @@ router.post('/violation', studentAuthMiddleware, sessionTracker, async (req: Req
       'devtools_open',
       'view_source',
       'extension_panel',
+      'extension_overlay',
       'screenshot_attempt',  // phím PrintScreen / PrtSc
       'print_attempt',       // Ctrl+P hoặc browser print dialog
       'suspicious_paste',    // Thâm nhập text lớn bất thường qua Maccy/Win+V Accessibility API
@@ -1041,7 +1075,7 @@ router.post('/violation', studentAuthMiddleware, sessionTracker, async (req: Req
       return res.status(400).json({ error: 'Invalid violation type' });
     }
 
-    const forensicOnly = type === 'rapid_text_insertion' || type === 'multiple_display_detected';
+    const forensicOnly = type === 'extension_overlay' || type === 'rapid_text_insertion' || type === 'multiple_display_detected';
     const existingResult = await db.query('SELECT * FROM violations WHERE student_id = ? AND type = ?', [parseInt(studentId), type]);
 
     if (!forensicOnly && existingResult.rows.length === 0) {
@@ -1056,10 +1090,10 @@ router.post('/violation', studentAuthMiddleware, sessionTracker, async (req: Req
     // tồn tại trên DB cũ) làm hỏng logic lock/auto-submit của MỌI loại vi phạm.
     // Vì vậy bọc riêng try/catch, nuốt lỗi và chỉ log ra console.
     try {
-      const preview = typeof content_preview === 'string' ? content_preview.slice(0, 500) : null;
+      const preview = type === 'suspicious_paste' && typeof content_preview === 'string' ? content_preview.slice(0, 500) : null;
       const textLen = Number.isFinite(text_length) ? Math.trunc(text_length) : null;
       const qId = typeof question_id === 'string' ? question_id : null;
-      const metadataJson = metadata && typeof metadata === 'object'
+      const metadataJson = type !== 'extension_overlay' && metadata && typeof metadata === 'object'
         ? JSON.stringify(metadata).slice(0, 2000)
         : null;
       await db.query(
@@ -1122,7 +1156,7 @@ router.post('/exam/recording-url', studentAuthMiddleware, async (req: Request, r
     // Chỉ cấp URL khi batch ở mode 's3' (chốt chặn server-side, tránh mod/ai lách).
     // Mode 'local' ghi ra máy học viên, không dùng S3 → không cấp URL.
     const batchRes = await db.query(`
-      SELECT b.record_mode, b.record_enabled, s.status, s.exam_deadline, s.submitted_at, s.recording_incomplete
+      SELECT b.record_mode, b.record_enabled, s.status, s.exam_deadline, s.submitted_at, s.recording_incomplete, s.recording_finalized_at
       FROM batches b JOIN students s ON s.batch_id = b.id
       WHERE b.id = ? AND s.id = ?
     `, [batchId, studentId]);
@@ -1145,7 +1179,11 @@ router.post('/exam/recording-url', studentAuthMiddleware, async (req: Request, r
       return res.status(409).json({ error: 'Exam is not in progress' });
     }
     if (!submittedRecordingGrace && batchRes.rows[0]?.exam_deadline && new Date() >= new Date(batchRes.rows[0].exam_deadline)) {
-      return res.status(410).json({ error: 'Deadline passed', reason: 'timeout' });
+      // Close answers first. The last segment may arrive just after the deadline.
+      await submitExamAtomically(studentId, 'timeout');
+    }
+    if (batchRes.rows[0]?.recording_finalized_at) {
+      return res.status(409).json({ error: 'Recording already finalized' });
     }
 
     const { partIndex, contentType } = req.body;
@@ -1154,12 +1192,8 @@ router.post('/exam/recording-url', studentAuthMiddleware, async (req: Request, r
     if (!Number.isInteger(idx) || idx < 0) {
       return res.status(400).json({ error: 'Invalid partIndex' });
     }
-    const existingPart = await db.query(
-      'SELECT id FROM recording_parts WHERE student_id = ? AND part_index = ?',
-      [studentId, idx]
-    );
-    if (existingPart.rows.length > 0) {
-      return res.status(409).json({ error: 'Recording part has already been finalized' });
+    if (idx > 1000 || idx !== await nextRecordingPart(studentId, batchId)) {
+      return res.status(409).json({ error: 'Recording part is not next in sequence' });
     }
 
     const { url, key } = await createRecordingUploadUrl({
@@ -1186,7 +1220,7 @@ router.post('/exam/recording-complete', studentAuthMiddleware, async (req: Reque
       return res.status(400).json({ error: 'Invalid recording part metadata' });
     }
     const exam = (await db.query(`
-      SELECT s.status, s.submitted_at, s.recording_incomplete, b.record_mode, b.record_enabled
+      SELECT s.status, s.submitted_at, s.recording_incomplete, s.recording_finalized_at, b.record_mode, b.record_enabled
       FROM students s JOIN batches b ON b.id = s.batch_id
       WHERE s.id = ? AND b.id = ?
     `, [studentId, batchId])).rows[0];
@@ -1199,6 +1233,11 @@ router.post('/exam/recording-complete', studentAuthMiddleware, async (req: Reque
       && Date.now() - new Date(exam.submitted_at).getTime() <= 15 * 60_000;
     if (!exam || (exam.status !== 'in_progress' && !submittedRecordingGrace)) return res.status(409).json({ error: 'Exam is not accepting recording parts' });
     if (recordMode !== 's3') return res.status(403).json({ error: 'S3 recording is not enabled' });
+    const next = await nextRecordingPart(studentId, batchId);
+    if (partIndex < next) return res.json({ success: true, already: true });
+    if (exam.recording_finalized_at || partIndex > 1000 || partIndex !== next) {
+      return res.status(409).json({ error: 'Invalid recording sequence' });
+    }
     const objectKey = `recordings/${batchId}/${studentId}/part${String(partIndex).padStart(3, '0')}.webm`;
     const { byteSize } = await inspectRecordingObject(objectKey);
     if (byteSize <= 0) return res.status(422).json({ error: 'Uploaded recording part is empty' });
@@ -1229,11 +1268,12 @@ router.post('/exam/recording-finalize', studentAuthMiddleware, async (req: Reque
                s.exam_started_at, s.recording_finalized_at, s.recording_final_part_index,
                b.record_mode, b.record_enabled
         FROM students s JOIN batches b ON b.id = s.batch_id
-        WHERE s.id = ?${USE_SQLITE ? '' : ' FOR UPDATE'}
-      `, [studentId])).rows[0];
+        WHERE s.id = ? AND b.id = ?${USE_SQLITE ? '' : ' FOR UPDATE'}
+      `, [studentId, batchId])).rows[0];
       const submittedRecordingGrace = row?.status === 'submitted' && row?.recording_incomplete && row?.submitted_at
         && Date.now() - new Date(row.submitted_at).getTime() <= 15 * 60_000;
-      if (!row || (row.status !== 'in_progress' && !submittedRecordingGrace)) {
+      if (!row || (row.status !== 'in_progress' && !submittedRecordingGrace &&
+          !(row.status === 'submitted' && row.recording_finalized_at && Number(row.recording_final_part_index) === finalPartIndex))) {
         throw Object.assign(new Error('Exam is not accepting recording finalization'), { code: 'NOT_IN_PROGRESS' });
       }
       const mode = effectiveBatchRecordMode(
@@ -1397,21 +1437,13 @@ router.get('/practice', studentAuthMiddleware, async (req: Request, res: Respons
       submission = { answer: '' };
     }
 
-    const autoSubmitPractice = async () => {
-      await db.query("UPDATE students SET status = 'submitted', disconnected_at = NULL WHERE id = ?", [studentId]);
-      const sub = await db.query('SELECT id FROM practice_submissions WHERE student_id = ?', [studentId]);
-      if (sub.rows[0]?.id) {
-        cache.addToQueue(sub.rows[0].id, studentId, 'practice');
-      }
-    };
-
     // Guard: hết giờ
     if (student.exam_deadline) {
       const deadline = new Date(student.exam_deadline);
       if (now >= deadline) {
         console.log('[getPractice] Deadline passed, auto-submitting student:', studentId);
-        await autoSubmitPractice();
-        return res.status(410).json({
+        await submitExamAtomically(studentId, 'timeout');
+                return res.status(410).json({
           error: 'Time is up. Your exam has been automatically submitted.',
           reason: 'timeout'
         });
@@ -1424,7 +1456,7 @@ router.get('/practice', studentAuthMiddleware, async (req: Request, res: Respons
       const absentSeconds = (now.getTime() - new Date(student.disconnected_at).getTime()) / 1000;
       if (absentSeconds > DISCONNECT_GRACE_SECONDS) {
         console.log('[getPractice] Student absent too long (%ds), auto-submitting:', Math.round(absentSeconds));
-        await autoSubmitPractice();
+        await submitExamAtomically(studentId, 'absent_too_long');
         return res.status(410).json({
           error: 'You were absent for more than 2 minutes. Your exam has been automatically submitted.',
           reason: 'absent_too_long'
@@ -1449,6 +1481,7 @@ router.get('/practice', studentAuthMiddleware, async (req: Request, res: Respons
 
     res.json({
       practice: { id: practice.id, name: practice.name, content_html: practice.content_html },
+      recording: await recordingState(studentId, req.studentPayload!.batchId),
       answer: submission.answer || '',
       time_remaining,
     });
@@ -1465,8 +1498,12 @@ router.post('/practice/answer', studentAuthMiddleware, async (req: Request, res:
     const { answer } = req.body;
 
     const result = await db.query(
-      'UPDATE practice_submissions SET answer = ?, updated_at = CURRENT_TIMESTAMP WHERE student_id = ?',
-      [answer ?? '', studentId]
+      `UPDATE practice_submissions SET answer = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE student_id = ? AND EXISTS (
+         SELECT 1 FROM students WHERE id = ? AND batch_id = ? AND status = 'in_progress'
+           AND exam_deadline > ?
+       )`,
+      [answer ?? '', studentId, studentId, req.studentPayload!.batchId, new Date().toISOString()]
     );
     if (result.rowCount === 0) {
       return res.status(404).json({ error: 'No practice submission found. Load the exam first.' });
@@ -1483,11 +1520,15 @@ router.post('/practice/submit', studentAuthMiddleware, async (req: Request, res:
   try {
     const studentId = req.studentPayload!.studentId;
 
-    await db.query("UPDATE students SET status = 'submitted' WHERE id = ?", [studentId]);
-
-    const subResult = await db.query('SELECT id FROM practice_submissions WHERE student_id = ?', [studentId]);
-    if (subResult.rows[0]?.id) {
-      cache.addToQueue(subResult.rows[0].id, studentId, 'practice');
+    const batch = (await db.query('SELECT practice_exam_id FROM batches WHERE id = ?', [req.studentPayload!.batchId])).rows[0];
+    if (!batch?.practice_exam_id) return res.status(400).json({ error: 'Not a practice batch' });
+    try {
+      await submitExamAtomically(studentId, 'manual', { requireCompleteRecording: true });
+    } catch (error: any) {
+      if (error?.code === 'RECORDING_INCOMPLETE') {
+        return res.status(409).json({ error: error.message, reason: 'recording_incomplete' });
+      }
+      throw error;
     }
 
     res.json({ success: true, message: 'Practice exam submitted. Results will be available shortly.' });
