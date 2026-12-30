@@ -106,7 +106,13 @@ function StudentConfirm() {
         setLoading(false);
         return;
       }
-      examRecorder.start({ mode: recordMode, password: recordingPassword });
+      try {
+        examRecorder.start({ mode: recordMode, password: recordingPassword, nextPartIndex: location.state?.nextRecordingPart });
+      } catch {
+        setError('Could not start recording. Check your browser and try again.');
+        setLoading(false);
+        return;
+      }
     }
 
     // Keep fullscreen request before any network call so the original click still supplies user activation.
@@ -114,16 +120,14 @@ function StudentConfirm() {
       await document.documentElement.requestFullscreen();
       if (!document.fullscreenElement) throw new Error('Fullscreen was not activated');
     } catch (e) {
-      if (recordMode !== 'none') await examRecorder.stopAndSave().catch(() => undefined);
+      if (recordMode !== 'none') examRecorder.cancelSetup();
       setError('Fullscreen is required. Allow fullscreen access to start the exam.');
       setLoading(false);
       return;
     }
 
     localStorage.setItem('recordMode', recordMode); // để /exam biết mode (none/local/s3)
-    if (recordMode === 'local' && recordingPassword) {
-      localStorage.setItem('recordingPassword', recordingPassword); // dùng ngầm cho resume-after-reload
-    }
+    localStorage.removeItem('recordingPassword');
     localStorage.setItem('studentId', studentId.toString());
     localStorage.setItem('studentToken', studentToken); // [C-4] Lưu JWT học viên
     localStorage.setItem('duration', duration.toString());

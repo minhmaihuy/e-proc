@@ -39,6 +39,7 @@ function StudentLogin() {
             identityMode: res.data.identity_mode || 'off',
             identityStatus: res.data.identity_status || 'not_required',
             identityRetentionDays: res.data.identity_retention_days,
+            nextRecordingPart: res.data.next_recording_part,
             recordingPassword: res.data.recording_password // chỉ có khi mode 'local' (server cấp, HV không thấy)
           }
         });

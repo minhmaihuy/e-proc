@@ -32,9 +32,12 @@ function getClient(): S3Client {
   if (!s3Client) {
     s3Client = new S3Client({
       region: REGION,
+      // The browser supplies the PUT body later. Do not sign the SDK's empty-body CRC.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
     ...(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY ? { credentials: {
       accessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
       secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
+      sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
     } } : {}),
     });
   }

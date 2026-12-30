@@ -8,6 +8,10 @@ These rules record defects found while implementing tenant isolation, operationa
 - FSA-CLS currently uses the default domain `epoc.devfasttrack.com`. Do not change it to `epoc.fsa.devfasttrack.com` or another tenant-labelled form unless a later requirement explicitly requests that migration.
 - Non-FSA tenants use `epoc.<tenant-slug>.devfasttrack.com`. The backend must derive this value from the trusted slug; the browser must never be the authority for tenant/domain ownership.
 
+## Recording regression prevention
+
+A timeslice is not an independent WebM. Rotate recorders on the same capture, preserve pending parts in order, and verify independent playback. Never sign an empty-body checksum for browser PUTs. Use a contiguous tenant-scoped manifest for resume, require HEAD and finalization for ordinary S3 submission, and preserve the 15-minute evidence-only grace after forced submission. Both Exam and Practice must enforce these invariants. See specs/recording-integrity-design.md.
+
 ## Defects and mandatory prevention
 
 | Defect found | Root cause | Rule that prevents recurrence | Required regression evidence |

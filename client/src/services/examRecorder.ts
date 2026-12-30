@@ -1,8 +1,7 @@
 // examRecorder.ts — Ghi màn hình bài thi. Hỗ trợ 2 chế độ:
 //   - 's3'   : upload thẳng lên AWS S3 qua presigned PUT URL (video không nằm trên máy HV).
 //   - 'local': ghi ra thư mục HV chọn, mỗi phần nén + MÃ HÓA AES-256 thành .zip. Password
-//              do server sinh & giữ (HV không thấy) → dù HV commit file zip lên GitLab cũng
-//              không tự mở lại được đề. Dùng File System Access API (Chrome/Edge).
+//              do server cấp cho trình duyệt. Dùng File System Access API (Chrome/Edge).
 //
 // Singleton ngoài React: phải sống xuyên qua navigate từ /confirm sang /exam nên không
 // dùng state của component.
@@ -17,21 +16,21 @@ const FPS = 5;
 const VIDEO_BITRATE = 600_000;             // ~600 kbps
 const PART_INTERVAL_MS = 5 * 60 * 1000;    // cắt & xử lý 1 phần mỗi 5 phút (~22MB)
 const TIMESLICE_MS = 1000;                 // ondataavailable mỗi giây
-const MAX_RETRY = 5;                       // số lần thử lại tối đa cho 1 phần (s3)
-const RETRY_BASE_MS = 3000;                // backoff cơ sở
+const MAX_RETRY = 2;
+const RETRY_BASE_MS = 1000;
 
 type RecordMode = 's3' | 'local';
 
 interface PendingPart {
   partIndex: number;
   blob: Blob;
-  attempts: number;
+  uploaded?: boolean;
 }
 
 // ── State module-level ───────────────────────────────────────────────────
 let stream: MediaStream | null = null;
 let recorder: MediaRecorder | null = null;
-let chunkBuffer: Blob[] = [];
+
 let partIndex = 0;
 let partTimer: ReturnType<typeof setInterval> | null = null;
 let onRecordingStopped: (() => void) | null = null;
@@ -45,10 +44,24 @@ let dirHandle: any = null;              // FileSystemDirectoryHandle (chỉ mode
 let localPassword: string | null = null; // password mã hóa zip (chỉ mode 'local')
 let sessionStamp = '';
 
-// Hàng đợi upload lỗi cần thử lại (chỉ mode 's3')
-let retryQueue: PendingPart[] = [];
-let retryTimer: ReturnType<typeof setTimeout> | null = null;
-let uploadChain: Promise<void> = Promise.resolve();
+let pending: PendingPart[] = [];
+let session = 0;
+let saving: Promise<void> | null = null;
+let stopping: Promise<void> | null = null;
+let lastStop = Promise.resolve();
+let warning = '';
+const watchers = new Set<(message: string) => void>();
+
+function setWarning(message: string) {
+  warning = message;
+  watchers.forEach(watch => watch(message));
+}
+
+export function watchRecording(watch: (message: string) => void) {
+  watchers.add(watch);
+  watch(warning);
+  return () => { watchers.delete(watch); };
+}
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -87,7 +100,10 @@ export function onCaptureStreamChanged(listener: (capture: MediaStream | null) =
 // bước confirm). Nếu track đã ended trước đó, gọi handler ngay để không bỏ sót.
 export function setOnRecordingStopped(cb: () => void): void {
   onRecordingStopped = cb;
-  if (recordingStoppedFired) cb();
+  if (recordingStoppedFired) {
+    recordingStoppedFired = false;
+    cb();
+  }
 }
 
 function makeStamp(): string {
@@ -98,59 +114,19 @@ function makeStamp(): string {
 
 // ── Mode S3: upload phần ───────────────────────────────────────────────────
 
-/** Upload 1 phần lên S3: xin presigned URL rồi PUT thẳng. Trả về thành công/thất bại. */
-async function uploadPart(part: PendingPart): Promise<boolean> {
-  try {
-    const res = await studentApi.getRecordingUploadUrl(part.partIndex, part.blob.type || 'video/webm');
-    const { url } = res.data;
-    const putRes = await fetch(url, {
-      method: 'PUT',
-      headers: { 'Content-Type': part.blob.type || 'video/webm' },
-      body: part.blob,
+async function uploadPart(part: PendingPart, generation: number) {
+  if (!part.uploaded) {
+    const { data } = await studentApi.getRecordingUploadUrl(part.partIndex, part.blob.type);
+    if (generation !== session) return;
+    const result = await fetch(data.url, {
+      method: 'PUT', headers: { 'Content-Type': part.blob.type }, body: part.blob,
+      signal: AbortSignal.timeout(60000),
     });
-    if (!putRes.ok) return false;
-    await studentApi.completeRecordingPart(part.partIndex, part.blob.size);
-    return true;
-  } catch (err) {
-    console.error('[examRecorder] uploadPart failed:', err);
-    return false;
+    if (!result.ok) throw new Error('Recording upload failed');
+    part.uploaded = true;
   }
-}
-
-/** Đưa 1 phần vào hàng đợi và thử upload; lỗi thì lên lịch retry nền. */
-function enqueueAndUpload(part: PendingPart): void {
-  void (async () => {
-    const ok = await uploadPart(part);
-    if (!ok) {
-      part.attempts += 1;
-      if (part.attempts <= MAX_RETRY) {
-        retryQueue.push(part);
-        scheduleRetry();
-      } else {
-        console.error(`[examRecorder] bỏ phần ${part.partIndex} sau ${MAX_RETRY} lần thử`);
-      }
-    }
-  })();
-}
-
-void enqueueAndUpload;
-
-/** Lên lịch xử lý hàng đợi retry với backoff tăng dần. */
-function scheduleRetry(): void {
-  if (retryTimer || retryQueue.length === 0) return;
-  const next = retryQueue[0];
-  const delay = RETRY_BASE_MS * Math.pow(2, Math.min(next.attempts - 1, 4)); // tối đa ~48s
-  retryTimer = setTimeout(async () => {
-    retryTimer = null;
-    const part = retryQueue.shift();
-    if (!part) return;
-    const ok = await uploadPart(part);
-    if (!ok) {
-      part.attempts += 1;
-      if (part.attempts <= MAX_RETRY) retryQueue.push(part);
-    }
-    if (retryQueue.length > 0) scheduleRetry();
-  }, delay);
+  // A lost acknowledgement must retry only the idempotent completion.
+  if (generation === session) await studentApi.completeRecordingPart(part.partIndex, part.blob.size);
 }
 
 // ── Mode Local: nén + mã hóa AES rồi ghi file .zip ─────────────────────────
@@ -161,56 +137,31 @@ function scheduleRetry(): void {
  */
 async function saveLocalPart(partIdx: number, blob: Blob): Promise<void> {
   if (!dirHandle || !localPassword) {
-    console.error('[examRecorder] saveLocalPart: thiếu dirHandle/password');
-    return;
+    throw new Error('Missing recording directory or password');
   }
   const part = String(partIdx).padStart(3, '0');
   const webmName = `exam_${sessionStamp}_part${part}.webm`;
   const zipName = `exam_${sessionStamp}_part${part}.zip`;
 
-  try {
-    // Tạo zip mã hóa AES-256 chứa 1 file .webm
-    const zipWriter = new ZipWriter(new BlobWriter('application/zip'), {
-      password: localPassword,
-      encryptionStrength: 3, // AES-256
-      level: 0,              // webm đã nén → không nén lại
-    });
-    await zipWriter.add(webmName, new BlobReader(blob));
-    const zipBlob = await zipWriter.close();
+  const folder = dirHandle;
+  // Tạo zip mã hóa AES-256 chứa 1 file .webm
+  const zipWriter = new ZipWriter(new BlobWriter('application/zip'), {
+    password: localPassword,
+    encryptionStrength: 3, // AES-256
+    level: 0,              // webm đã nén → không nén lại
+  });
+  await zipWriter.add(webmName, new BlobReader(blob));
+  const zipBlob = await zipWriter.close();
 
-    // Ghi file .zip vào thư mục
-    const fileHandle = await dirHandle.getFileHandle(zipName, { create: true });
-    const writable = await fileHandle.createWritable();
+  // Ghi file .zip vào thư mục
+  const fileHandle = await folder.getFileHandle(zipName, { create: true });
+  const writable = await fileHandle.createWritable();
+  try {
     await writable.write(zipBlob);
     await writable.close();
-  } catch (err) {
-    // Không để lỗi ghi/nén làm hỏng bài thi — chỉ log.
-    console.error('[examRecorder] saveLocalPart failed:', err);
-  }
-}
-
-// ── Cắt phần & định tuyến theo mode ────────────────────────────────────────
-
-/** Gộp buffer hiện tại thành 1 phần và xử lý (s3 upload / local zip); reset buffer. */
-async function flushPart(): Promise<void> {
-  if (chunkBuffer.length === 0) return;
-  const blob = new Blob(chunkBuffer, { type: 'video/webm' });
-  chunkBuffer = [];
-  const idx = partIndex;
-  partIndex += 1;
-
-  if (mode === 'local') {
-    await saveLocalPart(idx, blob);
-  } else {
-    const pending = { partIndex: idx, blob, attempts: 0 };
-    let uploaded = false;
-    for (let attempt = 0; attempt <= MAX_RETRY && !uploaded; attempt++) {
-      uploaded = await uploadPart(pending);
-      if (!uploaded && attempt < MAX_RETRY) {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_MS * Math.pow(2, Math.min(attempt, 4))));
-      }
-    }
-    if (!uploaded) throw new Error(`Recording part ${idx} failed to upload`);
+  } catch (error) {
+    await writable.abort().catch(() => undefined);
+    throw error;
   }
 }
 
@@ -262,95 +213,180 @@ export async function requestSetup(forMode: RecordMode = 's3'): Promise<{ ok: bo
   return { ok: true };
 }
 
-/**
- * Bắt đầu ghi. Phải gọi sau requestSetup() thành công.
- * opts.mode: 's3' | 'local'; opts.password: bắt buộc khi 'local'.
- */
-export function start(opts?: { mode?: RecordMode; password?: string | null }): void {
-  if (!stream) {
-    console.error('[examRecorder] start() gọi khi chưa có stream');
-    return;
-  }
-  mode = opts?.mode || 's3';
-  localPassword = opts?.password || null;
-  if (mode === 'local' && !localPassword) {
-    console.error('[examRecorder] start() mode=local nhưng thiếu password');
-  }
-
-  chunkBuffer = [];
-  partIndex = 0;
-  retryQueue = [];
-  uploadChain = Promise.resolve();
-  sessionStamp = makeStamp();
-
-  let mimeType = 'video/webm;codecs=vp9';
-  if (!MediaRecorder.isTypeSupported(mimeType)) {
-    mimeType = 'video/webm;codecs=vp8';
-  }
-
-  recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: VIDEO_BITRATE });
-  recorder.ondataavailable = (ev: BlobEvent) => {
-    if (ev.data && ev.data.size > 0) chunkBuffer.push(ev.data);
+// Each WebM has its own MediaRecorder. Timeslices alone are not standalone files.
+function startSegment(): void {
+  const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+    ? 'video/webm;codecs=vp9' : 'video/webm;codecs=vp8';
+  const segment = new MediaRecorder(stream!, { mimeType, videoBitsPerSecond: VIDEO_BITRATE });
+  const chunks: Blob[] = [];
+  const generation = session;
+  const index = partIndex;
+  const previousStop = lastStop;
+  const finished = new Promise<void>(resolve => {
+    segment.ondataavailable = event => {
+      if (event.data.size) chunks.push(event.data);
+    };
+    segment.onstop = async () => {
+      await previousStop;
+      if (generation === session) {
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        pending.push({ partIndex: index, blob });
+        void drain();
+      }
+      resolve();
+    };
+  });
+  segment.onerror = () => {
+    if (generation === session) interrupted();
   };
-  recorder.start(TIMESLICE_MS);
-  active = true;
-
-  // Cắt & xử lý 1 phần mỗi 5 phút
-  partTimer = setInterval(() => {
-    uploadChain = uploadChain.then(() => flushPart());
-  }, PART_INTERVAL_MS);
-
-  // Thí sinh bấm "Stop sharing" của trình duyệt giữa bài
-  recordingStoppedFired = false;
-  const track = stream.getVideoTracks()[0];
-  track.onended = () => {
-    active = false;
-    recordingStoppedFired = true;
-    notifyCaptureStreamChanged();
-    if (onRecordingStopped) onRecordingStopped();
-  };
+  segment.start(TIMESLICE_MS);
+  partIndex++;
+  recorder = segment;
+  lastStop = finished;
 }
 
-/**
- * Dừng ghi và xử lý nốt phần cuối. Gọi ở đầu handleSubmit (mọi đường: thủ công /
- * cheating / timeout). Idempotent. Chờ recorder flush dữ liệu còn đệm trước khi xử lý.
- */
-export async function stopAndSave(): Promise<void> {
-  if (partTimer) {
-    clearInterval(partTimer);
-    partTimer = null;
-  }
-
-  if (recorder && recorder.state !== 'inactive') {
-    await new Promise<void>((resolve) => {
-      recorder!.onstop = () => resolve();
-      try {
-        recorder!.requestData();
-      } catch { /* ignore */ }
-      recorder!.stop();
-    });
-  }
-
-  // Xử lý phần cuối. Mode local: await để đảm bảo file zip cuối được ghi xong trước khi rời trang.
-  if (mode === 'local') {
-    if (chunkBuffer.length > 0) {
-      const blob = new Blob(chunkBuffer, { type: 'video/webm' });
-      chunkBuffer = [];
-      const idx = partIndex;
-      partIndex += 1;
-      await saveLocalPart(idx, blob);
-    }
-  } else {
-    await uploadChain;
-    await flushPart();
-    if (partIndex > 0) await studentApi.finalizeRecording(partIndex - 1);
-  }
-
-  if (stream) {
-    stream.getTracks().forEach((t) => t.stop());
-    stream = null;
-    notifyCaptureStreamChanged();
-  }
-  recorder = null;
+function interrupted() {
+  if (!active || recordingStoppedFired) return;
   active = false;
+  recordingStoppedFired = true;
+  if (partTimer) clearInterval(partTimer);
+  notifyCaptureStreamChanged();
+  if (onRecordingStopped) {
+    recordingStoppedFired = false;
+    onRecordingStopped();
+  }
+}
+
+function releaseCapture() {
+  if (partTimer) clearInterval(partTimer);
+  partTimer = null;
+  active = false;
+  stream?.getTracks().forEach(track => {
+    track.onended = null;
+    track.stop();
+  });
+  stream = null;
+  recorder = null;
+  notifyCaptureStreamChanged();
+}
+
+export function cancelSetup() {
+  session++;
+  partIndex = 0;
+  releaseCapture();
+  dirHandle = null;
+  localPassword = null;
+  pending = [];
+  stopping = null;
+  saving = null;
+  onRecordingStopped = null;
+  recordingStoppedFired = false;
+  setWarning('');
+}
+
+export function start(opts: { mode: RecordMode; password?: string | null; nextPartIndex?: number }): void {
+  if (!stream || active) throw new Error('Screen capture is unavailable.');
+  mode = opts.mode;
+  localPassword = opts.password || null;
+  if (mode === 'local' && (!localPassword || !dirHandle)) {
+    cancelSetup();
+    throw new Error('Recording folder or password is missing.');
+  }
+  session++;
+  partIndex = opts.nextPartIndex ?? 0;
+  pending = [];
+  saving = null;
+  stopping = null;
+  lastStop = Promise.resolve();
+  recordingStoppedFired = false;
+  setWarning('');
+  sessionStamp = makeStamp() + '-' + crypto.randomUUID().slice(0, 8);
+  const track = stream.getVideoTracks()[0];
+  track.onended = interrupted;
+  try {
+    if (track.readyState === 'ended') throw new Error('Screen sharing stopped.');
+    startSegment();
+  } catch (error) {
+    cancelSetup();
+    throw error;
+  }
+  active = true;
+  partTimer = setInterval(() => {
+    if (!active || recorder?.state !== 'recording') return;
+    const previous = recorder;
+    try {
+      startSegment();
+    } catch {
+      interrupted();
+    } finally {
+      previous.stop();
+    }
+  }, PART_INTERVAL_MS);
+}
+
+// Keep failed parts in order. A later rotation or a manual retry resumes the queue.
+function drain(): Promise<void> {
+  if (saving) return saving;
+  const generation = session;
+  saving = (async () => {
+    while (pending.length && generation === session) {
+      const part = pending[0];
+      if (!part.blob.size) throw new Error('Empty recording');
+      if (mode === 'local') {
+        await saveLocalPart(part.partIndex, part.blob);
+      } else {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await uploadPart(part, generation);
+            break;
+          } catch (error) {
+            if (generation !== session || attempt >= MAX_RETRY) throw error;
+            await new Promise(resolve => setTimeout(resolve, RETRY_BASE_MS * 2 ** attempt));
+            if (generation !== session) return;
+          }
+        }
+      }
+      if (generation !== session) return;
+      pending.shift();
+      setWarning('');
+    }
+  })().catch(() => {
+    if (generation === session) setWarning(mode === 'local'
+      ? 'Video could not be saved. Check disk space and folder permissions, then retry.'
+      : 'Video upload failed. Check your connection and retry.');
+  }).finally(() => {
+    if (generation === session) saving = null;
+  });
+  return saving;
+}
+
+export async function retryPending(): Promise<void> {
+  await drain();
+  if (pending.length) throw new Error(warning);
+}
+
+// All segments, including the one being closed on a timer tick, must finish first.
+export function stopAndSave(): Promise<void> {
+  if (stopping) return stopping;
+  if (!recorder && !pending.length && !partIndex) return Promise.resolve();
+  stopping = (async () => {
+    active = false;
+    if (partTimer) clearInterval(partTimer);
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    await lastStop;
+    releaseCapture();
+    await retryPending();
+    if (mode === 's3' && partIndex > 0) await studentApi.finalizeRecording(partIndex - 1);
+    dirHandle = null;
+    localPassword = null;
+    partIndex = 0;
+    onRecordingStopped = null;
+    recordingStoppedFired = false;
+    setWarning('');
+  })().catch(error => {
+    stopping = null;
+    if (!warning) setWarning('Recording is incomplete. Check the connection and retry.');
+    throw error;
+  });
+  return stopping;
 }

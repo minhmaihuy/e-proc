@@ -90,7 +90,7 @@ Video tự xóa sau N ngày để không phình dung lượng và giảm rủi r
 
 ## Bước 4 — Tạo IAM user với quyền tối thiểu
 
-Tạo một tài khoản riêng chỉ có quyền **ghi** vào thư mục `recordings/` — nếu access key này lộ, kẻ tấn công cũng không xóa/đọc được dữ liệu khác.
+Ưu tiên IAM role của máy chủ. Cấp quyền ghi để upload và đọc để xác nhận kích thước bằng HEAD và xem lại video. Giới hạn cả hai quyền trong prefix `recordings/` của bucket tenant.
 
 ### 4.1 — Tạo Policy
 
@@ -103,23 +103,23 @@ Tạo một tài khoản riêng chỉ có quyền **ghi** vào thư mục `recor
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": "s3:PutObject",
+      "Action": ["s3:PutObject", "s3:GetObject"],
       "Resource": "arn:aws:s3:::TEN-BUCKET/recordings/*"
     }
   ]
 }
 ```
 
-3. **Next** → đặt tên policy: `eproc-recording-put-only` → **Create policy**.
+3. **Next** → đặt tên policy: `eproc-recording-objects` → **Create policy**.
 
-> Chỉ có `s3:PutObject` (ghi). Không có quyền đọc, xóa, liệt kê — đủ để backend cấp URL upload, không hơn.
+> Không cấp quyền xóa hoặc liệt kê bucket cho luồng ghi hình. Chỉ backend có quyền ký URL.
 
 ### 4.2 — Tạo User và gắn Policy
 
 1. IAM → **Users** → **Create user**.
 2. **User name**: `eproc-recording-uploader`.
 3. **KHÔNG** tích "Provide user access to the AWS Management Console" (user này chỉ dùng API, không cần đăng nhập console).
-4. **Next** → **Permissions options**: chọn **Attach policies directly** → tìm và tích `eproc-recording-put-only` (policy vừa tạo).
+4. **Next** → **Permissions options**: chọn **Attach policies directly** → tìm và tích `eproc-recording-objects` (policy vừa tạo).
 5. **Next** → **Create user**.
 
 ### 4.3 — Lấy Access Key

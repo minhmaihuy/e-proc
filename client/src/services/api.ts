@@ -51,7 +51,7 @@ export type StartExamResponse =
   | ({ success: false } & PracticeRedirectResponse);
 
 export type ExamQuestionsResponse =
-  | { questions: StudentExamQuestion[]; time_remaining: number | null }
+  | { questions: StudentExamQuestion[]; time_remaining: number | null; recording?: import('../hooks/useAssessmentRecording').RecordingState }
   | (PracticeRedirectResponse & { questions: []; time_remaining: null })
   | StudentExamQuestion[];
 
@@ -523,13 +523,13 @@ export const studentApi = {
 
   // Xin presigned PUT URL để upload 1 phần video record thẳng lên S3
   getRecordingUploadUrl: (partIndex: number, contentType: string) =>
-    api.post('/student/exam/recording-url', { partIndex, contentType }),
+    api.post('/student/exam/recording-url', { partIndex, contentType }, { timeout: 15000 }),
 
   completeRecordingPart: (partIndex: number, byteSize: number) =>
-    api.post('/student/exam/recording-complete', { partIndex, byteSize }),
+    api.post('/student/exam/recording-complete', { partIndex, byteSize }, { timeout: 15000 }),
 
   finalizeRecording: (finalPartIndex: number) =>
-    api.post('/student/exam/recording-finalize', { finalPartIndex }),
+    api.post('/student/exam/recording-finalize', { finalPartIndex }, { timeout: 15000 }),
 
   // --- Run code (học viên tự kiểm tra tính đúng đắn) ---
   runCode: (language: string, code: string, stdin?: string) =>

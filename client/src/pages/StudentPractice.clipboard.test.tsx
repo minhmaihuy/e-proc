@@ -120,6 +120,24 @@ describe('StudentPractice whole-page clipboard protection', () => {
     apiMocks.submitPractice.mockResolvedValue({ data: { success: true } });
   });
 
+  it('flushes the last edit before submitting Practice', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    renderPractice();
+    fireEvent.change(await screen.findByLabelText('Practice answer editor'), { target: { value: 'last edit' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Exam' }));
+    expect(await screen.findByText('Submission complete')).toBeInTheDocument();
+    expect(apiMocks.savePracticeAnswer).toHaveBeenCalledWith('last edit');
+    expect(apiMocks.savePracticeAnswer.mock.invocationCallOrder[0]).toBeLessThan(apiMocks.submitPractice.mock.invocationCallOrder[0]);
+  });
+
+  it('does not show practice content after reload until sharing resumes', async () => {
+    const response = await apiMocks.getPractice();
+    apiMocks.getPractice.mockResolvedValue({ data: { ...response.data, recording: { mode: 's3', nextPartIndex: 3 } } });
+    renderPractice();
+    expect(await screen.findByText('Restart Screen Recording')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Practice answer editor')).toBeNull();
+  });
+
   it('blocks and logs Ctrl+V when focus is on the Practice requirement', async () => {
     renderPractice();
     const requirement = await screen.findByText('Practice requirement content');
